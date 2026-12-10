@@ -1,37 +1,19 @@
-# Local stack: Postgres + LocalStack S3 + the service.
-#   docker compose up --build -d
-#   docker compose --profile sim run --rm --use-aliases simulator -scenario all
+# docker compose up --build -d        start everything
+# make sim                            send test webhooks (see README)
 services:
   postgres:
     image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: recordings
-      POSTGRES_PASSWORD: recordings
-      POSTGRES_DB: recordings
+    environment: {POSTGRES_USER: recordings, POSTGRES_PASSWORD: recordings, POSTGRES_DB: recordings}
     ports: ["5432:5432"]
-    volumes:
-      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U recordings"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
+    volumes: ["./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U recordings"], interval: 2s, retries: 30}
 
-  localstack:
-    # Pinned: newer LocalStack images may require an auth token.
+  localstack:                       # stands in for AWS S3
     image: localstack/localstack:4.0
-    environment:
-      SERVICES: s3,kms
-      AWS_DEFAULT_REGION: ap-south-1
-      S3_BUCKET: consultation-recordings-local
+    environment: {SERVICES: "s3,kms"}
     ports: ["4566:4566"]
-    volumes:
-      - ./deploy/localstack/init-s3.sh:/etc/localstack/init/ready.d/init-s3.sh:ro
-    healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/s3-ready"]
-      interval: 3s
-      timeout: 5s
-      retries: 40
+    volumes: ["./deploy/localstack/init-s3.sh:/etc/localstack/init/ready.d/init-s3.sh:ro"]
+    healthcheck: {test: ["CMD-SHELL", "test -f /tmp/s3-ready"], interval: 3s, retries: 40}
 
   app:
     build: .
@@ -39,36 +21,18 @@ services:
       postgres: {condition: service_healthy}
       localstack: {condition: service_healthy}
     environment:
-      HTTP_ADDR: ":8080"
-      ADMIN_ADDR: ":9090"
-      WEBHOOK_SECRETS: local-dev-secret
+      WEBHOOK_SECRET: local-dev-secret
       DATABASE_URL: postgres://recordings:recordings@postgres:5432/recordings?sslmode=disable
       S3_BUCKET: consultation-recordings-local
       S3_ENDPOINT: http://localstack:4566
-      S3_PATH_STYLE: "true"
-      S3_SSE: aws:kms
-      AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
-      # The simulator stands in for the partner's bucket. In production this
-      # is consult-recordings-prod.s3.ap-south-1.amazonaws.com and http is off.
-      ALLOWED_RECORDING_HOSTS: simulator:9100,host.docker.internal:9100
-      ALLOW_INSECURE_HTTP: "true"
-      WORKERS: "4"
-      BACKOFF_BASE: 2s
-      SWEEP_INTERVAL: 10s
-    extra_hosts: ["host.docker.internal:host-gateway"]
-    ports: ["8080:8080", "9090:9090"]
+      ALLOWED_RECORDING_HOSTS: simulator:9100   # the fake partner; on AWS this is the partner's S3 host
+      ALLOW_HTTP: "true"                        # local only
+    ports: ["8080:8080"]
 
-  # Fake partner. Run on demand:
-  #   docker compose --profile sim run --rm --use-aliases simulator -scenario audio
-  simulator:
+  simulator:                        # fake partner, run on demand: make sim
     build: .
     profiles: ["sim"]
-    entrypoint: ["/usr/local/bin/simulator",
-                 "-file-base", "http://simulator:9100",
-                 "-webhook", "http://app:8080/webhooks/consultation-recordings",
-                 "-admin", "http://app:9090"]
-    environment:
-      WEBHOOK_SECRET: local-dev-secret
-    depends_on: [app]
+    entrypoint: ["/usr/local/bin/simulator", "-file-base", "http://simulator:9100",
+                 "-webhook", "http://app:8080/webhooks/consultation-recordings"]

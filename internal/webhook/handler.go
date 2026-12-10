@@ -1,137 +1,122 @@
-// Package webhook implements the partner-facing HTTP endpoint.
+// Package webhook is the endpoint the partner calls.
 //
-// The handler does as little as possible: verify, validate, persist, wake a
-// worker, answer. All network I/O to the partner's bucket happens in the
-// worker pool, so the partner always gets an answer in milliseconds.
+// It does as little as possible so it can answer in milliseconds:
+// check the signature, check the payload, save one row, wake a worker.
+// The actual download happens later, in internal/transfer.
 package webhook
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
 	"time"
-
-	"github.com/codesbykunal/s3upload/internal/metrics"
-	"github.com/codesbykunal/s3upload/internal/recording"
 )
 
-// SignatureHeader is the header that carries the partner's HMAC.
-const SignatureHeader = "x-order-signature"
+// Payload is the JSON the partner sends (fields we don't need are ignored).
+type Payload struct {
+	PharmacyOrderID             string `json:"pharmacyOrderId"`
+	Status                      string `json:"status"`
+	RecordingType               string `json:"recordingType"`
+	RecordingURL                string `json:"recordingUrl"`
+	RecordingURLExpiresAtMillis int64  `json:"recordingUrlExpiresAtMillis"`
+}
 
-// maxBodyBytes caps the request body. Real payloads are ~1.5 KB.
-const maxBodyBytes = 64 << 10
-
-// Store is the part of the persistence layer the handler needs.
+// Store saves a new recording. It returns false if the order already exists.
 type Store interface {
-	Receive(ctx context.Context, ev recording.Event) (recording.ReceiveResult, error)
+	Insert(ctx context.Context, orderID, recType, url string, expiresAt time.Time) (bool, error)
 }
 
 type Handler struct {
-	Secrets      []string
-	Policy       HostPolicy
+	Secret       string
+	AllowedHosts []string // partner's S3 host(s); the URL is not covered by the signature
+	AllowHTTP    bool     // local development only
 	Store        Store
-	Notify       func() // wakes the worker pool; may be nil
-	ExpirySafety time.Duration
-	Timeout      time.Duration // budget for the DB write
+	Wake         func() // tells a worker there's new work
 	Log          *slog.Logger
-	Now          func() time.Time
 }
 
-type response struct {
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
+var orderIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+var typeForStatus = map[string]string{
+	"AUDIO_RECORDING_AVAILABLE": "AUDIO",
+	"VIDEO_RECORDING_AVAILABLE": "VIDEO",
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	now := time.Now
-	if h.Now != nil {
-		now = h.Now
-	}
-	log := h.Log
-	if log == nil {
-		log = slog.Default()
-	}
-
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			h.reply(w, http.StatusRequestEntityTooLarge, "rejected", "body too large")
-			return
-		}
-		h.reply(w, http.StatusBadRequest, "rejected", "could not read body")
-		return
-	}
-
+	start := time.Now()
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	var p Payload
-	if err := json.Unmarshal(body, &p); err != nil {
-		metrics.Webhooks.WithLabelValues("bad_json").Inc()
-		h.reply(w, http.StatusBadRequest, "rejected", "invalid JSON")
+	if err != nil || json.Unmarshal(body, &p) != nil {
+		reply(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	log := h.Log.With("order", p.PharmacyOrderID)
+
+	// 1. Signature first. Nothing else happens for an unsigned request.
+	if !ValidSignature(h.Secret, p.PharmacyOrderID, r.Header.Get("x-order-signature")) {
+		log.Warn("webhook rejected: bad signature → 401")
+		reply(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	// Authenticate before doing anything else with the payload. The error is
-	// deliberately generic: no hint whether the header was missing or wrong.
-	if !VerifySignature(h.Secrets, p.PharmacyOrderID, r.Header.Get(SignatureHeader)) {
-		metrics.Webhooks.WithLabelValues("bad_signature").Inc()
-		log.Warn("webhook signature rejected", "remote", r.RemoteAddr,
-			"has_header", r.Header.Get(SignatureHeader) != "")
-		h.reply(w, http.StatusUnauthorized, "rejected", "unauthorized")
+	// 2. Payload. These can't be fixed by a retry, so answer 400.
+	if msg := h.validate(p); msg != "" {
+		log.Warn("webhook rejected: " + msg + " → 400")
+		reply(w, http.StatusBadRequest, msg)
 		return
 	}
 
-	log = log.With("pharmacy_order_id", p.PharmacyOrderID, "myrx_reference_id", p.MyrxReferenceID)
-
-	ev, err := p.Validate(h.Policy, now(), h.ExpirySafety)
+	// 3. Save. The primary key on pharmacyOrderId makes duplicates a no-op.
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	created, err := h.Store.Insert(ctx, p.PharmacyOrderID, p.RecordingType, p.RecordingURL,
+		time.UnixMilli(p.RecordingURLExpiresAtMillis))
 	if err != nil {
-		metrics.Webhooks.WithLabelValues("invalid").Inc()
-		log.Warn("webhook payload rejected", "err", err)
-		h.reply(w, http.StatusBadRequest, "rejected", err.Error())
+		// Not saved: answer 5xx so the partner retries (at 5/10/15 s).
+		log.Error("webhook not saved (database error) → 503", "err", err)
+		reply(w, http.StatusServiceUnavailable, "try again")
+		return
+	}
+	if !created {
+		log.Info("duplicate webhook, already have it → 200", "took", time.Since(start).String())
+		reply(w, http.StatusOK, "duplicate")
 		return
 	}
 
-	ctx := r.Context()
-	if h.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, h.Timeout)
-		defer cancel()
-	}
-	res, err := h.Store.Receive(ctx, ev)
-	if err != nil {
-		// We could not durably record the event. Answer 5xx so the partner's
-		// retries (5s/10s/15s) act as our buffer while the DB recovers.
-		metrics.Webhooks.WithLabelValues("store_error").Inc()
-		log.Error("webhook could not be persisted", "err", err)
-		h.reply(w, http.StatusServiceUnavailable, "error", "temporarily unavailable")
-		return
-	}
-
-	metrics.Webhooks.WithLabelValues(string(res)).Inc()
-	switch res {
-	case recording.ReceiveCreated, recording.ReceiveRefreshed:
-		if ev.ExpiredOnArrival {
-			metrics.Recordings.WithLabelValues("expired_on_arrival").Inc()
-			log.Error("recording link already expired on arrival", "expires_at", ev.URLExpiresAt)
-		} else {
-			log.Info("recording queued", "result", res, "type", ev.Type, "expires_at", ev.URLExpiresAt)
-			if h.Notify != nil {
-				h.Notify()
-			}
-		}
-	case recording.ReceiveConflict:
-		// 2xx anyway: a retry would carry the same payload and conflict again.
-		log.Error("webhook conflicts with existing recording; needs investigation", "type", ev.Type)
-	default:
-		log.Info("duplicate webhook ignored", "result", res)
-	}
-	h.reply(w, http.StatusOK, string(res), "")
+	// 4. Wake a worker and answer. No downloading in the request.
+	h.Wake()
+	log.Info("webhook accepted: saved as RECEIVED → 200", "type", p.RecordingType, "took", time.Since(start).String())
+	reply(w, http.StatusOK, "accepted")
 }
 
-func (h *Handler) reply(w http.ResponseWriter, code int, status, msg string) {
+func (h *Handler) validate(p Payload) string {
+	if !orderIDPattern.MatchString(p.PharmacyOrderID) {
+		return "bad pharmacyOrderId"
+	}
+	if typ, ok := typeForStatus[p.Status]; !ok || typ != p.RecordingType {
+		return "status and recordingType don't match"
+	}
+	u, err := url.Parse(p.RecordingURL)
+	if err != nil || !(u.Scheme == "https" || (u.Scheme == "http" && h.AllowHTTP)) {
+		return "recordingUrl must be https"
+	}
+	if !slices.Contains(h.AllowedHosts, strings.ToLower(u.Host)) {
+		return "recordingUrl host not allowed"
+	}
+	if p.RecordingURLExpiresAtMillis <= 0 {
+		return "missing recordingUrlExpiresAtMillis"
+	}
+	return ""
+}
+
+func reply(w http.ResponseWriter, code int, status string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(response{Status: status, Error: msg})
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
 }
